@@ -1,0 +1,315 @@
+name: Crawl YouTube Suggestions Per Niche (Single YML)
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      target_per_niche:
+        description: "Target keyword YouTube per niche"
+        required: false
+        default: "10000"
+      hl:
+        description: "Bahasa (hl), contoh: id atau en"
+        required: false
+        default: "id"
+      gl:
+        description: "Region (gl), contoh: ID atau US"
+        required: false
+        default: "ID"
+
+permissions:
+  contents: write
+
+jobs:
+  crawl_youtube:
+    runs-on: ubuntu-latest
+    timeout-minutes: 285
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run inline Python YouTube keyword crawler per niche
+        env:
+          TARGET_PER_NICHE: ${{ github.event.inputs.target_per_niche || '10000' }}
+          HL: ${{ github.event.inputs.hl || 'id' }}
+          GL: ${{ github.event.inputs.gl || 'ID' }}
+          MAX_RUNTIME_MINUTES: "280"
+        run: |
+          python - << 'EOF'
+          import json
+          import os
+          import random
+          import re
+          import string
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from collections import deque
+
+          START_TIME = time.time()
+          MAX_RUNTIME_SECONDS = int(os.getenv("MAX_RUNTIME_MINUTES", "280")) * 60
+
+          USER_AGENTS = [
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
+          ]
+
+          # Modifier awalan (gabungan Indonesia & Inggris yang umum di pencarian YouTube)
+          PREFIX_MODIFIERS = [
+              "cara", "tutorial", "review", "unboxing", "rekomendasi", "tips",
+              "fakta", "sejarah", "cerita", "alur cerita", "how to", "best",
+              "top", "what is", "why", "shorts", "belajar", "harga",
+          ]
+
+          # Modifier akhiran khas pencarian video & YouTube Shorts
+          SUFFIX_MODIFIERS = [
+              "shorts", "youtube shorts", "viral", "terbaru", "2026", "pemula",
+              "lengkap", "indonesia", "murah", "terbaik", "review", "unboxing",
+              "tutorial", "cara", "tips", "vs", "full", "episode", "part 1",
+              "gameplay", "lucu", "asli", "palsu", "modifikasi", "rumahan",
+          ]
+
+
+          def is_time_up() -> bool:
+              return (time.time() - START_TIME) >= MAX_RUNTIME_SECONDS
+
+
+          def sanitize_filename_part(text: str) -> str:
+              slug = re.sub(r"[^a-z0-9]+", "_", text.strip().lower()).strip("_")
+              return slug or "niche"
+
+
+          def get_youtube_suggestions(seed: str, hl: str = "id", gl: str = "ID") -> list[str]:
+              query = urllib.parse.quote(seed)
+              # Parameter ds=yt mengarahkan autocomplete khusus ke database pencarian YouTube
+              url = (
+                  f"https://suggestqueries.google.com/complete/search"
+                  f"?client=firefox&ds=yt&hl={hl}&gl={gl}&q={query}"
+              )
+              req = urllib.request.Request(
+                  url,
+                  headers={"User-Agent": random.choice(USER_AGENTS)},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                  suggestions = data[1] if isinstance(data, list) and len(data) > 1 else []
+                  return [s.strip().lower() for s in suggestions if isinstance(s, str) and s.strip()]
+              except urllib.error.HTTPError as e:
+                  if e.code == 429:
+                      print("[!] Rate limit (429) terdeteksi. Menunggu 30 detik...")
+                      for _ in range(30):
+                          if is_time_up():
+                              break
+                          time.sleep(1)
+                  return []
+              except Exception:
+                  return []
+
+
+          def load_seeds_from_txt(filepath: str) -> list[str]:
+              if not os.path.exists(filepath):
+                  return []
+              seeds = []
+              with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                  for line in f:
+                      clean = line.strip()
+                      if clean and not clean.startswith("#"):
+                          seeds.append(clean.lower())
+              return list(dict.fromkeys(seeds))
+
+
+          def load_existing_keywords(filepath: str) -> set[str]:
+              if not os.path.exists(filepath):
+                  return set()
+              existing = set()
+              with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                  for line in f:
+                      clean = line.strip().lower()
+                      if clean:
+                          existing.add(clean)
+              return existing
+
+
+          def save_keywords(filepath: str, keywords: set[str]) -> None:
+              folder = os.path.dirname(filepath)
+              if folder:
+                  os.makedirs(folder, exist_ok=True)
+              with open(filepath, "w", encoding="utf-8") as f:
+                  for kw in sorted(keywords):
+                      f.write(kw + "\n")
+
+
+          def build_queries_for_term(term: str, deep: bool = False) -> list[str]:
+              queries = [term]
+
+              for ch in string.ascii_lowercase + string.digits:
+                  queries.append(f"{term} {ch}")
+
+              for ch in string.ascii_lowercase:
+                  queries.append(f"{ch} {term}")
+
+              for mod in SUFFIX_MODIFIERS:
+                  queries.append(f"{term} {mod}")
+              for mod in PREFIX_MODIFIERS:
+                  queries.append(f"{mod} {term}")
+
+              if deep:
+                  for c1 in string.ascii_lowercase:
+                      for c2 in string.ascii_lowercase:
+                          queries.append(f"{term} {c1}{c2}")
+
+                  for ch in string.ascii_lowercase:
+                      for mod in PREFIX_MODIFIERS[:8]:
+                          queries.append(f"{mod} {term} {ch}")
+
+              return list(dict.fromkeys(queries))
+
+
+          def crawl_single_niche(
+              niche_seed: str,
+              output_file: str,
+              target_total: int = 10000,
+              hl: str = "id",
+              gl: str = "ID",
+              delay: float = 0.35,
+              max_empty_queries: int = 600,
+          ) -> tuple[set[str], bool]:
+              found = load_existing_keywords(output_file)
+              found.add(niche_seed)
+
+              queue = deque([(niche_seed, True)])
+              queried_phrases = set()
+              req_count = 0
+              consecutive_no_new = 0
+              stopped_by_time = False
+
+              while queue and len(found) < target_total:
+                  if is_time_up():
+                      stopped_by_time = True
+                      print(f"[{niche_seed}] Batas waktu tercapai. Menyimpan progress...")
+                      break
+
+                  current_term, is_root = queue.popleft()
+                  candidate_queries = build_queries_for_term(current_term, deep=is_root)
+
+                  for q in candidate_queries:
+                      if is_time_up():
+                          stopped_by_time = True
+                          print(f"[{niche_seed}] Batas waktu tercapai saat query '{q}'.")
+                          break
+                      if len(found) >= target_total:
+                          break
+                      if q in queried_phrases:
+                          continue
+                      queried_phrases.add(q)
+
+                      suggestions = get_youtube_suggestions(q, hl=hl, gl=gl)
+                      req_count += 1
+                      new_added = 0
+
+                      for sug in suggestions:
+                          if niche_seed not in sug:
+                              continue
+                          if sug not in found:
+                              found.add(sug)
+                              new_added += 1
+                              if len(sug.split()) <= 5 and len(queue) < 5000:
+                                  queue.append((sug, False))
+
+                      if new_added == 0:
+                          consecutive_no_new += 1
+                      else:
+                          consecutive_no_new = 0
+
+                      if req_count % 25 == 0:
+                          elapsed_min = (time.time() - START_TIME) / 60
+                          print(
+                              f"[{niche_seed}] [Req: {req_count}] [{elapsed_min:.1f}m] "
+                              f"YT Keyword: {len(found)}/{target_total} | Antrean: {len(queue)} | Query: '{q}'"
+                          )
+
+                      if req_count % 250 == 0:
+                          save_keywords(output_file, found)
+
+                      if consecutive_no_new >= max_empty_queries and len(queue) == 0:
+                          break
+
+                      time.sleep(delay + random.uniform(0.05, 0.2))
+
+                  if stopped_by_time or (consecutive_no_new >= max_empty_queries and len(queue) == 0):
+                      break
+
+              save_keywords(output_file, found)
+              return found, stopped_by_time
+
+
+          def main():
+              seed_txt_file = "keywords.txt"
+              output_pattern = "yt_niche_{slug}.txt"
+              target_per_niche = int(os.getenv("TARGET_PER_NICHE", "10000"))
+              hl = os.getenv("HL", "id")
+              gl = os.getenv("GL", "ID")
+
+              all_seeds = load_seeds_from_txt(seed_txt_file)
+              if not all_seeds:
+                  print(f"Tidak ada seed ditemukan di {seed_txt_file}. Isi minimal 1 keyword dulu.")
+                  return
+
+              print(f"Ditemukan {len(all_seeds)} niche di {seed_txt_file}: {', '.join(all_seeds)}")
+              print(f"Target YouTube Suggestion | Bahasa: {hl} | Region: {gl}")
+              print(f"Batas waktu eksekusi aman: {MAX_RUNTIME_SECONDS // 60} menit")
+
+              for idx, niche in enumerate(all_seeds, start=1):
+                  if is_time_up():
+                      print(f"\n[!] Batas waktu tercapai sebelum memproses niche ke-{idx} ('{niche}'). Keluar untuk export.")
+                      break
+
+                  slug = sanitize_filename_part(niche)
+                  output_file = output_pattern.format(slug=slug)
+                  before_count = len(load_existing_keywords(output_file))
+
+                  print(f"\n--- [{idx}/{len(all_seeds)}] Proses YouTube niche: '{niche}' -> {output_file} ---")
+                  combined, stopped_by_time = crawl_single_niche(
+                      niche_seed=niche,
+                      output_file=output_file,
+                      target_total=target_per_niche,
+                      hl=hl,
+                      gl=gl,
+                      delay=0.35,
+                  )
+
+                  print(f"Status niche '{niche}': {'Dihentikan karena batas waktu' if stopped_by_time else 'Selesai'}")
+                  print(f"  - Keyword baru : {len(combined) - before_count}")
+                  print(f"  - Total di file: {len(combined)} (target: {target_per_niche})")
+
+                  if stopped_by_time:
+                      break
+
+
+          if __name__ == "__main__":
+              main()
+          EOF
+
+      - name: Commit and push updated YouTube niche files
+        if: always()
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add yt_niche_*.txt || true
+          if git diff --staged --quiet; then
+            echo "Tidak ada perubahan file yt_niche_*.txt untuk di-commit."
+          else
+            git commit -m "chore: update YouTube niche keyword files [skip ci]"
+            git pull --rebase origin "${GITHUB_REF#refs/heads/}" || true
+            git push
+          fi
